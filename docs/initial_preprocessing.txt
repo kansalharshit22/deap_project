@@ -1,0 +1,262 @@
+================================================================================
+  DEAP MULTIMODAL PIPELINE — INITIAL PREPROCESSING
+  Detailed Technical Description
+================================================================================
+
+Project Context
+---------------
+This preprocessing stage prepares the DEAP (Database for Emotion Analysis using
+Physiological signals) dataset for a unified multimodal framework that integrates
+EEG, pulse rate (BVP), and GSR (galvanic skin response). Each modality captures
+a functionally distinct dimension of candidate/participant state:
+
+  - EEG  → cognitive engagement and mental workload
+  - BVP  → physiological stress response (heart rate / HRV)
+  - GSR  → emotional arousal (sympathetic nervous system activation)
+
+Although DEAP uses music-video stimuli rather than interview tasks, the same
+preprocessing pipeline applies directly to interview recordings collected with
+identical sensor types.
+
+
+================================================================================
+1. DATA SOURCE AND INPUT FORMAT
+================================================================================
+
+Location : data_preprocessed_python/s01.dat … s32.dat
+Format   : Python pickle (latin1 encoding required)
+Subjects : 32 participants
+Trials   : 40 per participant (one per music video)
+
+Each .dat file contains a dictionary:
+
+  subject['data']   → shape (40, 40, 8064)
+  subject['labels'] → shape (40, 4)
+
+  labels columns: [valence, arousal, dominance, liking]  (scale 1–9)
+
+Channel layout in the 40-channel array (0-based indexing):
+
+  Channels  0–31  : EEG electrodes (32 channels, 10–20 international layout)
+  Channel   32    : hEOG (horizontal electrooculogram)
+  Channel   33    : vEOG (vertical electrooculogram)
+  Channel   34    : zEMG (zygomaticus major — facial expression)
+  Channel   35    : tEMG (trapezius — shoulder tension)
+  Channel   36    : GSR  (galvanic skin response, skin conductance in Ohms)
+  Channel   37    : Respiration belt
+  Channel   38    : BVP  (blood volume pulse / plethysmograph)
+  Channel   39    : Skin temperature
+
+Sampling rate : 128 Hz (already downsampled from original 512 Hz by DEAP authors)
+Trial length  : 8064 samples = 63 seconds total per trial
+
+
+================================================================================
+2. BASELINE REMOVAL AND MODALITY SELECTION
+================================================================================
+
+Each 63-second trial consists of:
+  - Samples   0 – 383  : 3-second pre-stimulus baseline (participant at rest)
+  - Samples 384 – 8063  : 60-second stimulus period (video playing)
+
+Action: Discard the first 384 samples (3 seconds × 128 Hz).
+
+Rationale: The baseline captures resting physiology unrelated to the stimulus.
+All subsequent analysis uses only the 60-second stimulus window (7680 samples).
+
+Selected modalities for this project:
+
+  EEG : channels 0–31  → shape (40 trials, 32 channels, 7680 samples)
+  GSR : channel 36     → shape (40 trials, 7680 samples)
+  BVP : channel 38     → shape (40 trials, 7680 samples)
+
+
+================================================================================
+3. EEG PREPROCESSING
+================================================================================
+
+Input  : (n_trials, 32, 7680) raw EEG microvolt signals
+Output : normalized broad-band EEG + 4 band-decomposed signals
+
+Step 3.1 — DC Offset Removal
+  For each trial and each of the 32 channels independently:
+    eeg_corrected = eeg - mean(eeg, axis=time)
+  Purpose: Removes slow DC drift caused by electrode impedance changes,
+           amplifier offset, and movement artifacts below 4 Hz.
+
+Step 3.2 — Bandpass Filtering (4–45 Hz, Butterworth, order 4)
+  Filter type : zero-phase Butterworth (scipy.signal.filtfilt)
+  Passband    : 4.0 Hz to 45.0 Hz
+  Purpose:
+    - High-pass at 4 Hz  : removes remaining DC drift, sweat artifacts, movement
+    - Low-pass at 45 Hz  : removes muscle artifact (EMG), electrical line noise
+  Zero-phase (filtfilt): filter applied forward and backward to eliminate
+  phase distortion, preserving temporal alignment of cognitive events.
+
+Step 3.3 — Z-Score Normalization
+  For each trial and each channel:
+    eeg_norm = (eeg - mean) / std
+  Purpose: Standardizes amplitude across channels and trials, making features
+  comparable across subjects with different absolute signal levels.
+
+Step 3.4 — Frequency Band Decomposition
+  The bandpass-filtered EEG is further decomposed into four canonical bands:
+
+  Band    Frequency Range   Cognitive Association
+  ------  ----------------  ------------------------------------------
+  Theta   4 – 8 Hz          Drowsiness, memory encoding, meditation
+  Alpha   8 – 13 Hz         Relaxed wakefulness, cortical idling
+  Beta    13 – 30 Hz        Active thinking, concentration, anxiety
+  Gamma   30 – 45 Hz        High-level cognitive binding, perception
+
+  Each band is extracted with an independent Butterworth bandpass filter
+  applied to the broad-band filtered signal (not the raw signal).
+
+EEG Output Arrays (per subject):
+  eeg_normalized  : (40, 32, 7680) — z-scored broad-band EEG
+  eeg_theta       : (40, 32, 7680) — theta-band signals
+  eeg_alpha       : (40, 32, 7680) — alpha-band signals
+  eeg_beta        : (40, 32, 7680) — beta-band signals
+  eeg_gamma       : (40, 32, 7680) — gamma-band signals
+
+
+================================================================================
+4. GSR PREPROCESSING
+================================================================================
+
+Input  : (n_trials, 7680) raw skin conductance (Ohms)
+Output : normalized GSR + tonic (SCL) + phasic (SCR) components
+
+GSR reflects sympathetic nervous system arousal via sweat gland activity.
+It has two superimposed components:
+  - Tonic  (SCL): slow baseline conductance level — sustained arousal state
+  - Phasic (SCR): rapid transient deflections — event-related arousal responses
+
+Step 4.1 — Low-Pass Filtering (1 Hz, Butterworth, order 4)
+  GSR is an inherently slow signal (changes over seconds to minutes).
+  A 1 Hz low-pass removes high-frequency electrical noise and motion artifacts
+  while preserving all physiologically meaningful conductance changes.
+
+Step 4.2 — Z-Score Normalization
+  Applied per trial to standardize conductance levels across subjects.
+  Note: GSR absolute values vary greatly between individuals; normalization
+  is essential before cross-subject comparison.
+
+Step 4.3 — Tonic / Phasic Decomposition
+  Tonic (SCL):
+    Apply an additional very-low-pass filter at 0.05 Hz to the 1 Hz filtered
+    signal. This isolates the slow baseline drift of skin conductance level.
+    Rising SCL over a trial indicates increasing sustained arousal.
+
+  Phasic (SCR):
+    phasic = gsr_filtered - tonic
+    The residual after subtracting the tonic component contains only the fast
+    transient skin conductance responses (SCR peaks), each corresponding to
+    a discrete arousal event (e.g., emotional moment in the video).
+
+GSR Output Arrays (per subject):
+  gsr_normalized : (40, 7680) — z-scored filtered GSR
+  gsr_tonic      : (40, 7680) — Skin Conductance Level (SCL)
+  gsr_phasic     : (40, 7680) — Skin Conductance Response (SCR) residual
+
+
+================================================================================
+5. BVP PREPROCESSING
+================================================================================
+
+Input  : (n_trials, 7680) raw blood volume pulse (plethysmograph)
+Output : normalized BVP + heartbeat peaks + RR intervals + BPM
+
+BVP measures blood volume changes in peripheral tissue with each heartbeat.
+It is the basis for extracting heart rate (BPM) and heart rate variability
+(HRV), which index autonomic nervous system balance and stress response.
+
+Step 5.1 — Bandpass Filtering (0.5–8 Hz, Butterworth, order 4)
+  Passband: 0.5 Hz to 8.0 Hz
+  - High-pass at 0.5 Hz : removes baseline wander from breathing and movement
+  - Low-pass at 8 Hz    : removes high-frequency noise; 8 Hz accommodates
+                          heart rates up to ~480 BPM (far above physiological max)
+  Effective heart rate range captured: ~30–150 BPM
+
+Step 5.2 — Z-Score Normalization
+  Applied per trial. Normalization ensures consistent peak-detection thresholds
+  across subjects with different BVP signal amplitudes.
+
+Step 5.3 — Heartbeat Peak Detection
+  Method: scipy.signal.find_peaks with prominence-based detection
+  Parameters:
+    distance   = 0.4 s × 128 Hz = 51 samples (minimum inter-beat interval)
+    prominence = 0.5 (on z-scored signal)
+  Each detected peak corresponds to one cardiac systole (heartbeat).
+
+Step 5.4 — Cardiovascular Metrics
+  RR intervals: time between consecutive peaks (seconds)
+    RR_i = (peak_{i+1} - peak_i) / 128
+
+  BPM (beats per minute):
+    BPM = 60 / mean(RR_intervals)
+
+  If fewer than 2 peaks are detected in a trial, BPM is set to NaN.
+
+BVP Output Arrays (per subject):
+  bvp_normalized  : (40, 7680) — z-scored filtered BVP
+  bvp_bpm         : (40,)        — average BPM per trial
+  bvp_peaks       : (40,) object — peak sample indices per trial
+  bvp_rr_intervals: (40,) object — RR interval arrays per trial (seconds)
+
+
+================================================================================
+6. OUTPUT STORAGE
+================================================================================
+
+Processed data is saved per subject as compressed NumPy archives:
+
+  processed/s01_processed.npz … processed/s32_processed.npz
+
+Each .npz file contains all arrays listed in Sections 3–5 plus:
+  labels : (40, 4) — [valence, arousal, dominance, liking]
+
+File size: approximately 80–100 MB per subject (compressed).
+
+
+================================================================================
+7. HOW TO RUN
+================================================================================
+
+Process all 32 subjects:
+  python run_preprocessing.py
+
+Process specific subjects:
+  python run_preprocessing.py --subjects 1 2 3
+
+Python path (Windows):
+  & "C:\Users\HARSHIT KANSAL\AppData\Local\Python\pythoncore-3.14-64\python.exe" run_preprocessing.py
+
+Source code:
+  deap_pipeline/config.py         — all constants and paths
+  deap_pipeline/load_data.py      — .dat loading and modality extraction
+  deap_pipeline/preprocess.py     — EEG, GSR, BVP preprocessing functions
+  deap_pipeline/run_preprocessing.py — batch runner
+
+
+================================================================================
+8. MAPPING TO INTERVIEW FRAMEWORK
+================================================================================
+
+When adapting this pipeline to interview recordings:
+
+  DEAP Step              Interview Equivalent
+  ---------------------  ------------------------------------------
+  Baseline removal       Remove pre-question resting period
+  EEG 4–45 Hz bandpass   Same — cognitive engagement monitoring
+  GSR tonic/phasic       Same — stress/arousal during answers
+  BVP peak detection     Same — heart rate response to questions
+  60 s trial window      Replace with per-question time segments
+  Arousal labels         Replace with interviewer ratings / performance scores
+
+The preprocessing code requires only path and trial-segmentation changes;
+all filter parameters and modality logic remain valid for interview data.
+
+================================================================================
+END OF DOCUMENT
+================================================================================

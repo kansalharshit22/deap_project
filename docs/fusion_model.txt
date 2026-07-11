@@ -1,0 +1,450 @@
+================================================================================
+  DEAP MULTIMODAL PIPELINE — FUSION MODEL
+  Detailed Technical Description
+================================================================================
+
+Project Context
+---------------
+This document describes the multimodal fusion model that combines features
+extracted from EEG (cognitive), GSR (affective), and BVP (physiological stress)
+into a unified prediction of participant arousal state.
+
+The fusion model is designed as a hierarchical late-fusion architecture that:
+  1. Respects the distinct functional role of each modality
+  2. Allows each modality to contribute an independent probabilistic vote
+  3. Learns cross-modal interaction patterns at a meta-classification stage
+  4. Generalizes to unseen participants via Leave-One-Subject-Out evaluation
+
+Primary prediction target (demonstration on DEAP):
+  Binary high/low arousal classification (self-report arousal > 5 on 1–9 scale)
+
+Interview framework mapping:
+  High arousal proxy → candidate stress / anxiety during interview
+  Low arousal proxy  → candidate calm / confident state
+
+
+================================================================================
+1. PIPELINE OVERVIEW
+================================================================================
+
+The full pipeline has three stages:
+
+  [Preprocessed Signals]  →  [Feature Extraction]  →  [Fusion Model]
+
+  processed/sXX_processed.npz
+           │
+           ▼
+  ┌─────────────────────────────────────────────────────────┐
+  │  FEATURE EXTRACTION (feature_extraction.py)             │
+  │                                                         │
+  │  EEG (13 features)  GSR (7 features)  BVP (6 features) │
+  │         │                  │                  │         │
+  │         └──────────────────┼──────────────────┘         │
+  │                            ▼                            │
+  │               Fused vector (26 features)                  │
+  └─────────────────────────────────────────────────────────┘
+           │
+           ▼
+  ┌─────────────────────────────────────────────────────────┐
+  │  HIERARCHICAL LATE FUSION MODEL (fusion_model.py)       │
+  │                                                         │
+  │  Stage 1: Per-modality standardization                  │
+  │  Stage 2: Modality-level classifiers (Logistic Reg.)    │
+  │  Stage 3: Meta-classifier (Random Forest)               │
+  └─────────────────────────────────────────────────────────┘
+           │
+           ▼
+  Prediction: High / Low Arousal (+ probability score)
+
+
+================================================================================
+2. FEATURE EXTRACTION
+================================================================================
+
+Feature extraction converts the preprocessed time-series into fixed-length
+numerical vectors (one vector per trial). All features are computed on the
+60-second stimulus window only.
+
+--------------------------------------------------------------------------------
+2.1  EEG Features (13 features per trial)
+--------------------------------------------------------------------------------
+
+Source signals: band-decomposed EEG (theta, alpha, beta, gamma) and
+               normalized broad-band EEG.
+
+Feature Name              Description
+------------------------  --------------------------------------------------
+theta_power_mean          Mean squared amplitude of theta band, averaged
+                          across all 32 channels. Proxy for drowsiness /
+                          internal focus during stimulus.
+
+theta_power_std           Standard deviation of per-channel theta power.
+                          High value = heterogeneous theta activity across
+                          scalp (uneven cognitive state).
+
+alpha_power_mean          Mean alpha band power across channels.
+                          High alpha = relaxed/idling cortex; low alpha =
+                          active processing.
+
+alpha_power_std           Spatial variability of alpha power across channels.
+
+beta_power_mean           Mean beta band power. Elevated beta indicates active
+                          cognitive engagement and mental workload — primary
+                          EEG marker for interview cognitive performance.
+
+beta_power_std            Spatial variability of beta power.
+
+gamma_power_mean          Mean gamma band power. Associated with high-level
+                          perceptual binding and intense cognitive processing.
+
+gamma_power_std           Spatial variability of gamma power.
+
+engagement_index          beta_power / (alpha_power + theta_power)
+                          Ratio widely used in neurofeedback and BCI literature
+                          as a cognitive engagement / mental workload index.
+                          High value = actively engaged; low = drowsy/passive.
+
+alpha_asymmetry_f4_f3     log(power_F4_alpha) - log(power_F3_alpha)
+                          Frontal alpha asymmetry (right minus left).
+                          Positive = relative left-frontal activation, associated
+                          with approach motivation; negative = withdrawal/aversion.
+                          Uses electrodes F3 (ch 2) and F4 (ch 18).
+
+broad_power               Mean squared amplitude of channel-averaged normalized
+                          broad-band EEG. Overall EEG energy.
+
+broad_std                 Temporal standard deviation of channel-averaged EEG.
+                          High value = variable cognitive state over the trial.
+
+alpha_beta_ratio          alpha_power / beta_power
+                          Inverse engagement indicator; high ratio = relaxed.
+
+--------------------------------------------------------------------------------
+2.2  GSR Features (7 features per trial)
+--------------------------------------------------------------------------------
+
+Source signals: tonic (SCL), phasic (SCR), and normalized GSR.
+
+Feature Name              Description
+------------------------  --------------------------------------------------
+scl_mean                  Mean tonic skin conductance level.
+                          Higher SCL = higher sustained sympathetic arousal.
+                          Primary tonic arousal marker for interview stress.
+
+scl_slope                 Linear slope of tonic GSR over the 60-second window.
+                          Positive slope = arousal increasing over time
+                          (e.g., growing anxiety during an interview answer).
+
+scl_std                   Standard deviation of tonic level.
+                          Variability in sustained arousal state.
+
+scr_count                 Number of detected phasic SCR peaks.
+                          Each peak = discrete arousal event. More SCRs =
+                          more emotional reactivity to stimulus content.
+
+scr_mean_amplitude        Mean amplitude of detected SCR peaks.
+                          Larger SCRs = stronger emotional responses.
+
+scr_sum_amplitude         Sum of all SCR amplitudes.
+                          Cumulative phasic arousal over the trial.
+
+gsr_range                 Peak-to-peak range of normalized GSR signal.
+                          Overall dynamic range of skin conductance response.
+
+SCR peak detection parameters:
+  Minimum inter-peak distance : 1.0 second
+  Prominence threshold        : 0.1 (on z-scored phasic signal)
+
+--------------------------------------------------------------------------------
+2.3  BVP Features (6 features per trial)
+--------------------------------------------------------------------------------
+
+Source signals: RR intervals and BPM from heartbeat peak detection.
+
+Feature Name              Description
+------------------------  --------------------------------------------------
+bpm                       Average heart rate (beats per minute) for the trial.
+                          Elevated HR = sympathetic activation / stress response.
+                          Primary cardiovascular stress marker for interviews.
+
+mean_rr                   Mean RR interval in seconds.
+                          Inverse of heart rate; used for HRV computation.
+
+rmssd                     Root Mean Square of Successive RR Differences.
+                          HRV metric reflecting parasympathetic (vagal) activity.
+                          Higher RMSSD = greater autonomic flexibility / lower stress.
+                          Gold-standard time-domain HRV measure.
+
+sdnn                      Standard deviation of RR intervals.
+                          Overall HRV reflecting combined sympathetic and
+                          parasympathetic influence. Lower SDNN = higher stress.
+
+rr_range                  Max RR interval - min RR interval.
+                          Spread of inter-beat timing; autonomic flexibility proxy.
+
+n_beats                   Number of detected heartbeats in the trial.
+                          Signal quality indicator; very low count suggests
+                          poor BVP recording and unreliable HR metrics.
+
+Note: RMSSD, SDNN, and mean_rr are set to NaN when fewer than 2 peaks are
+detected. The fusion model's imputer replaces NaN with the training median.
+
+--------------------------------------------------------------------------------
+2.4  Fused Feature Vector
+--------------------------------------------------------------------------------
+
+All modality features are concatenated:
+
+  X_fused = [EEG (13) | GSR (7) | BVP (6)]  →  26-dimensional vector per trial
+
+Full dataset dimensions (all 32 subjects):
+  X_fused : (1280, 26)   — 1280 trials total
+  y       : (1280,)      — binary arousal labels
+  groups  : (1280,)      — subject ID (1–32) per trial
+
+
+================================================================================
+3. FUSION MODEL ARCHITECTURE
+================================================================================
+
+Model class: HierarchicalLateFusionModel (fusion_model.py)
+
+Fusion strategy: Hierarchical Late Fusion
+  - "Late" = each modality is processed independently before combination
+  - "Hierarchical" = two-level classification (modality-level → meta-level)
+
+Rationale for late fusion over early fusion:
+  Early fusion (concatenating raw signals) requires all modalities to share
+  the same temporal resolution and is sensitive to missing data.
+  Late fusion on extracted features is more robust, interpretable, and allows
+  each modality to be processed by domain-appropriate methods before merging.
+
+--------------------------------------------------------------------------------
+3.1  Stage 1 — Per-Modality Standardization
+--------------------------------------------------------------------------------
+
+For each modality independently (EEG, GSR, BVP):
+  1. Impute missing values (median imputation for NaN in BVP HRV features)
+  2. Z-score standardization (StandardScaler — zero mean, unit variance)
+
+Fit scalers ONLY on training data within each cross-validation fold to
+prevent information leakage from test subjects.
+
+Output: X_eeg_scaled (n, 13), X_gsr_scaled (n, 7), X_bvp_scaled (n, 6)
+
+--------------------------------------------------------------------------------
+3.2  Stage 2 — Modality-Level Classifiers
+--------------------------------------------------------------------------------
+
+Three independent Logistic Regression classifiers are trained:
+
+  clf_eeg : EEG features  (13-dim) → P(high arousal | EEG)
+  clf_gsr : GSR features  (7-dim)  → P(high arousal | GSR)
+  clf_bvp : BVP features  (6-dim)  → P(high arousal | BVP)
+
+Each classifier produces a single probability score in [0, 1] per trial,
+representing that modality's independent estimate of high arousal.
+
+Why logistic regression at this stage:
+  - Interpretable modality-level contribution
+  - Fast to train within each CV fold
+  - Outputs calibrated probabilities for the meta-classifier
+
+Modality-level probability interpretation:
+  P_eeg = 0.8  →  EEG patterns strongly suggest high arousal
+  P_gsr = 0.6  →  GSR moderately suggests high arousal
+  P_bvp = 0.4  →  BVP weakly suggests low arousal (disagreement signal)
+
+--------------------------------------------------------------------------------
+3.3  Stage 3 — Meta-Classifier (Late Fusion)
+--------------------------------------------------------------------------------
+
+Meta-feature vector constructed by concatenation:
+
+  meta_X = [P_eeg, P_gsr, P_bvp, X_fused_scaled]
+         = [  1   ,   1   ,   1   ,      26       ]
+         = 29-dimensional meta-feature vector
+
+Components:
+  P_eeg, P_gsr, P_bvp (3 values) : modality-level probability votes
+  X_fused_scaled (26 values)     : full standardized feature set
+
+Meta-classifier: Random Forest (200 trees, max depth 8, balanced classes)
+
+Why Random Forest for meta-classification:
+  - Captures non-linear cross-modal interactions (e.g., high beta + rising SCL
+    + elevated BPM together indicate strong multi-system arousal)
+  - Robust to feature scale differences among the 29 meta-features
+  - Provides feature importance for interpretability
+  - Handles the combined probability + raw feature input naturally
+
+Final output:
+  P(high arousal) = meta_clf.predict_proba(meta_X)[:, 1]
+  Prediction      = 1 if P >= 0.5, else 0
+
+
+================================================================================
+4. ARCHITECTURE DIAGRAM
+================================================================================
+
+                    PREPROCESSED SIGNALS
+                    (per trial, 60 seconds)
+                           │
+          ┌────────────────┼────────────────┐
+          ▼                ▼                ▼
+    ┌──────────┐    ┌──────────┐    ┌──────────┐
+    │   EEG    │    │   GSR    │    │   BVP    │
+    │ 32 ch ×  │    │ SCL/SCR  │    │ HR/HRV   │
+    │ 7680 smp │    │ 7680 smp │    │ 7680 smp │
+    └────┬─────┘    └────┬─────┘    └────┬─────┘
+         │               │               │
+         ▼               ▼               ▼
+    13 features     7 features      6 features
+         │               │               │
+         ▼               ▼               ▼
+    Standardize     Standardize     Standardize
+         │               │               │
+         ▼               ▼               ▼
+    Logistic Reg.   Logistic Reg.   Logistic Reg.
+         │               │               │
+         ▼               ▼               ▼
+       P_eeg           P_gsr           P_bvp
+         │               │               │
+         └───────────────┼───────────────┘
+                         │
+                         ▼
+              ┌──────────────────────┐
+              │  META-CLASSIFIER     │
+              │  Input: [P_eeg,      │
+              │         P_gsr,       │
+              │         P_bvp,       │
+              │         X_fused_26]  │
+              │  Model: Random Forest│
+              └──────────┬───────────┘
+                         │
+                         ▼
+              P(high arousal) → Binary prediction
+              + confidence score for interviewer dashboard
+
+
+================================================================================
+5. EVALUATION PROTOCOL
+================================================================================
+
+Method: Leave-One-Subject-Out (LOSO) Cross-Validation
+
+  For each of 32 folds:
+    - Hold out 1 subject (40 trials) as test set
+    - Train on remaining 31 subjects (1240 trials)
+    - Predict on held-out subject's 40 trials
+    - Record accuracy, F1, and AUC for that fold
+
+  Final metrics: averaged across all 32 folds
+
+Why LOSO (not random k-fold):
+  Physiological signals vary enormously between individuals (different baseline
+  HR, skin conductance levels, EEG patterns). Random splitting would leak
+  subject-specific patterns into training, producing optimistically biased
+  results. LOSO simulates deployment on a completely new candidate in an
+  interview setting — the realistic evaluation scenario.
+
+Metrics reported:
+  Accuracy  : fraction of correct binary predictions
+  F1 Score  : harmonic mean of precision and recall (handles class imbalance)
+  AUC-ROC   : area under ROC curve (threshold-independent discrimination)
+  Classification report : per-class precision, recall, F1
+
+
+================================================================================
+6. OUTPUT FILES
+================================================================================
+
+features/multimodal_features.npz
+  X_eeg, X_gsr, X_bvp, X_fused — feature matrices
+  y                              — binary labels
+  groups                         — subject IDs
+  feature_names                  — list of 26 feature name strings
+
+fusion_results/loso_results.npz
+  accuracy, f1, auc               — overall metrics
+  predictions, probabilities    — per-trial outputs
+  y, groups                     — ground truth and subject IDs
+
+fusion_results/classification_report.txt
+  sklearn classification report (precision/recall per class)
+
+
+================================================================================
+7. HOW TO RUN
+================================================================================
+
+Prerequisite: run preprocessing first (processed/sXX_processed.npz must exist)
+
+Run fusion on all available subjects:
+  python run_fusion.py
+
+Run on specific subjects:
+  python run_fusion.py --subjects 1 2 3
+
+Windows Python path:
+  & "C:\Users\HARSHIT KANSAL\AppData\Local\Python\pythoncore-3.14-64\python.exe" run_fusion.py
+
+Source code:
+  deap_pipeline/feature_extraction.py — feature computation
+  deap_pipeline/fusion_model.py       — model, training, evaluation
+  run_fusion.py                       — entry point script
+
+
+================================================================================
+8. ADAPTING TO INTERVIEW DATA
+================================================================================
+
+Component              DEAP (current)              Interview (future)
+---------------------  --------------------------  ---------------------------------
+Input segments         60 s video trials           Per-question answer windows
+Target label           Self-report arousal > 5     Interviewer stress/performance score
+EEG features           Same 13 features            Same — cognitive engagement
+GSR features           Same 7 features             Same — anxiety/arousal during answers
+BVP features           Same 6 features             Same — physiological stress response
+Fusion architecture    Hierarchical late fusion    Same architecture
+Evaluation             LOSO cross-validation       LOSO across candidates
+Output                 Arousal probability         Candidate state score for interviewer
+
+To adapt:
+  1. Collect synchronized EEG + GSR + BVP during mock interviews
+  2. Segment recordings by question timestamps
+  3. Run the same preprocessing pipeline (preprocess.py)
+  4. Extract features (feature_extraction.py)
+  5. Replace arousal labels with interviewer ratings
+  6. Train and evaluate with the same fusion model (fusion_model.py)
+
+The meta-classifier output P(high stress) can be displayed on an interviewer
+dashboard as a quantitative, data-driven supplement to human judgment —
+directly serving the project goal of reducing subjectivity in evaluation.
+
+
+================================================================================
+9. FUTURE EXTENSIONS
+================================================================================
+
+Early Fusion (optional):
+  Concatenate raw normalized signals before feature extraction for deep learning
+  models (CNN/LSTM) that learn spatiotemporal patterns directly.
+
+Attention-Based Fusion:
+  Replace the Random Forest meta-classifier with a learned attention mechanism
+  that dynamically weights each modality's contribution per trial:
+    fusion = α_eeg · EEG_feat + α_gsr · GSR_feat + α_bvp · BVP_feat
+  where α values are learned and sum to 1.
+
+Multi-Task Learning:
+  Simultaneously predict arousal, valence, and dominance from the same fused
+  representation to capture the full affective space of candidate state.
+
+Transfer Learning:
+  Pre-train fusion weights on DEAP, fine-tune on a small interview dataset
+  to leverage large-scale physiological data for a data-scarce target domain.
+
+================================================================================
+END OF DOCUMENT
+================================================================================
